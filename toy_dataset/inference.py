@@ -1,4 +1,9 @@
-# NOTE: this script loads in a pre-trained LLM and runs inference over binary dataset in one of two ways: either compute the distortion of dataset with respect to LLM over all possible compresssed methods, or uses an off-the-shelf prompt compression algorithm to compress the context and then compute the distortion over the performance of the black-box LLM.
+# NOTE: Inference pipeline for the toy synthetic dataset:
+# - Iterate over each example (context x, query q, answer y).
+# - For each compression method / prompt candidate m, build the decoder input and
+#   query the LLM to get a distortion value (log-loss or accuracy).
+# - Store per-(x,q,m) losses (and rates/ratios) into a JSONL file that later feeds
+#   the optimal RD solver.
 
 import os
 import sys
@@ -24,6 +29,14 @@ from Selective_Context.selective_context import SelectiveContext
 
 MAX_LENGTH = 128    # maximum length of input to LLM
 MAX_STRING_LEN = 10
+
+
+def make_erased_prompt(context, query):
+    """
+    Construct the prompt delivered to the LLM when the compressed prompt is erased.
+    Here we drop the context entirely and keep only the query (no useful info from x).
+    """
+    return query
 
 def seed_everything(seed):
     random.seed(seed)
@@ -62,7 +75,12 @@ def main(args):
 
     enc_model_name = args.enc_model_id.split("/")[-1]
     dec_model_name = args.dec_model_id.split("/")[-1]
-    filename = os.path.join(args.save_dir, (f"{enc_model_name}_" if args.mode not in ["inference", "optimal"] else "") + f"{dec_model_name}" + (f"_iter_size={args.iter_size}" if (args.mode == "llmlingua" or args.mode == "llmlingua_query") else "") + (f"_ratio={args.ratio}" if args.mode in ["llmlingua", "selective", "llmlingua_query", "llmlingua2", "query_select", "adaptive_query_select"] else "") + f"_{args.distortion}" + f"_{args.mode}" + ("_forced" if args.force_tokenization else "") + ("_ft" if args.from_finetuned else "") + ".jsonl")
+    default_fname = (f"{enc_model_name}_" if args.mode not in ["inference", "optimal"] else "") + f"{dec_model_name}" + (f"_iter_size={args.iter_size}" if (args.mode == "llmlingua" or args.mode == "llmlingua_query") else "") + (f"_ratio={args.ratio}" if args.mode in ["llmlingua", "selective", "llmlingua_query", "llmlingua2", "query_select", "adaptive_query_select"] else "") + f"_{args.distortion}" + f"_{args.mode}" + ("_forced" if args.force_tokenization else "") + ("_ft" if args.from_finetuned else "") + ".jsonl"
+    if args.output_path is not None:
+        filename = args.output_path
+        os.makedirs(os.path.dirname(filename), exist_ok=True) if os.path.dirname(filename) else None
+    else:
+        filename = os.path.join(args.save_dir, default_fname)
     print(f"Saving results to {filename}")
 
     # check if filename exists. if it does, delete it
@@ -82,6 +100,7 @@ def main(args):
 
     if args.mode == "inference":
         tokenizer = AutoTokenizer.from_pretrained(args.dec_model_id)
+        dec_tokenizer = tokenizer
     elif args.mode in ["llmlingua", "llmlingua_query"]:
         tokenizer = AutoTokenizer.from_pretrained(args.enc_model_id)
         dec_tokenizer = AutoTokenizer.from_pretrained(args.dec_model_id)
@@ -97,6 +116,7 @@ def main(args):
         enc_model = compressor.model
     elif args.mode == "optimal":
         tokenizer = AutoTokenizer.from_pretrained(args.dec_model_id)
+        dec_tokenizer = tokenizer
         with open("./data/binary_strings.json", "r") as f:
             binary_strings = json.load(f)
 
@@ -117,8 +137,34 @@ def main(args):
         query = query[0]
         answer = answer[0]
 
+        channel_warnings = {"zero": False, "one": False}
+
+        def compute_channel_loss(prompt_text):
+            """Monte Carlo average distortion under the chosen channel model."""
+            if args.channel_type == "clean":
+                input_ids2, attn_mask2, labels2 = get_input(prompt_text, query, answer, dec_tokenizer, force_tokenization=args.force_tokenization, with_instructions=True, query_first=False, device=device)
+                loss_val, _ = get_loss(dec_model, input_ids2, attn_mask2, labels2, args.distortion)
+                return float(loss_val)
+            if args.channel_type == "erasure":
+                eps = args.erasure_prob
+                num_mc = args.erasure_mc_samples
+                if abs(eps) < 1e-6 and not channel_warnings["zero"]:
+                    print("Warning: erasure_prob ~ 0, results should match clean channel.")
+                    channel_warnings["zero"] = True
+                if abs(eps - 1.0) < 1e-6 and not channel_warnings["one"]:
+                    print("Note: erasure_prob ~ 1, all prompts are erased; loss should be independent of m.")
+                    channel_warnings["one"] = True
+                losses = []
+                for _ in range(num_mc):
+                    channel_prompt = make_erased_prompt(context, query) if np.random.rand() < eps else prompt_text
+                    input_ids2, attn_mask2, labels2 = get_input(channel_prompt, query, answer, dec_tokenizer, force_tokenization=args.force_tokenization, with_instructions=True, query_first=False, device=device)
+                    loss_val, _ = get_loss(dec_model, input_ids2, attn_mask2, labels2, args.distortion)
+                    losses.append(loss_val)
+                return float(np.mean(losses))
+            raise ValueError(f"Unknown channel_type: {args.channel_type}")
+
         if args.mode == "inference":
-            loss, _ = get_loss(dec_model, input_ids, attn_mask, labels, args.distortion)
+            loss = compute_channel_loss(context)
             loss_dict = {"idx": item_idx, "context": context, "query": query, "answer": answer, "loss": loss}
         elif args.mode in ["llmlingua", "llmlingua_query"]:
             if args.mode == "llmlingua_query":
@@ -135,9 +181,7 @@ def main(args):
             else:
                 ratio = len(tokenizer(compressed_prompt, add_special_tokens=False)['input_ids']) / len(tokenizer(context, add_special_tokens=False)['input_ids']) # NOTE: "- 1" is not needed for pythia tokenizer
 
-            input_ids2, attn_mask2, labels2 = get_input(compressed_prompt, query, answer, dec_tokenizer, force_tokenization=args.force_tokenization, with_instructions=True, query_first=False, device=device)      # NOTE: query_first is false, even for llmlingua_query, because the decoder LLM is trained on the context first
-
-            loss, _ = get_loss(dec_model, input_ids2, attn_mask2, labels2, args.distortion)
+            loss = compute_channel_loss(compressed_prompt)
             loss_dict = {"idx": item_idx, "context": context, "query": query, "answer": answer, "compressed_context": compressed_prompt, "loss": loss, "ratio": ratio}
         elif args.mode in ["llmlingua2", "query_select", "adaptive_query_select"]:
             with torch.no_grad():
@@ -160,9 +204,7 @@ def main(args):
             ratio = len(keep_tokens) / len(pos_probs)
 
             compressed_prompt = tokenizer.decode(keep_tokens)
-            input_ids2, attn_mask2, labels2 = get_input(compressed_prompt, query, answer, dec_tokenizer, force_tokenization=args.force_tokenization, with_instructions=True, device=device)
-
-            loss, _ = get_loss(dec_model, input_ids2, attn_mask2, labels2, args.distortion)
+            loss = compute_channel_loss(compressed_prompt)
             loss_dict = {"idx": item_idx, "context": context, "query": query, "answer": answer, "compressed_context": compressed_prompt, "loss": loss, "ratio": ratio}
         elif args.mode == "selective":
             compressed_prompt, _ = compressor(context, reduce_ratio=args.ratio, reduce_level='token')
@@ -172,22 +214,18 @@ def main(args):
             else:
                 ratio = len(tokenizer(compressed_prompt, add_special_tokens=False)['input_ids']) / len(tokenizer(context, add_special_tokens=False)['input_ids'])
 
-            input_ids2, attn_mask2, labels2 = get_input(compressed_prompt, query, answer, dec_tokenizer, force_tokenization=args.force_tokenization, with_instructions=True, device=device)
-
-            loss, _ = get_loss(dec_model, input_ids2, attn_mask2, labels2, args.distortion)
+            loss = compute_channel_loss(compressed_prompt)
             loss_dict = {"idx": item_idx, "context": context, "query": query, "answer": answer, "compressed_context": compressed_prompt, "loss": loss, "ratio": ratio}
         elif args.mode == "optimal":
             context_dict = {}
             for length in tqdm(range(1, len(context))):
                 all_contexts = binary_strings[str(length)]     # get all possible binary contexts of given length
                 for ctx in all_contexts:
-                    input_ids2, attn_mask2, labels2 = get_input(ctx, query, answer, tokenizer, force_tokenization=args.force_tokenization, with_instructions=True, device=device)
-
-                    loss, _ = get_loss(dec_model, input_ids2, attn_mask2, labels2, args.distortion)
+                    loss = compute_channel_loss(ctx)
                     context_dict[ctx] = loss
 
             # get loss for the original context
-            loss, _ = get_loss(dec_model, input_ids, attn_mask, labels, args.distortion)
+            loss = compute_channel_loss(context)
             loss_dict = {"idx": item_idx, "context": context, "query": query, "answer": answer, "loss": loss, "context_dict": context_dict}
         else:
             raise ValueError("Invalid mode")
@@ -204,6 +242,7 @@ if __name__ == "__main__":
     parser.add_argument('--dec_model_id', type=str, required=True, help='Hugging Face model ID to use')
     parser.add_argument('--enc_model_id', type=str, required=True, help='Hugging Face model ID to use')
     parser.add_argument('--data_path', type=str, default='./data/val_set.jsonl', help='path to the dataset')
+    parser.add_argument('--output_path', type=str, default=None, help='optional explicit path for output JSONL')
     parser.add_argument('--save_dir', type=str, default='./out', help='path to save the results')
     parser.add_argument('--config_name', type=str, required=True, help='config name for the transition matrix that was used to generate the data')
     parser.add_argument('--mode', type=str, required=True, help='operating mode for this script. Must be one of "inference", "llmlingua", "llmlingua_query", "selective", "query_select", "adaptive_query_select", "optimal"')
@@ -214,6 +253,9 @@ if __name__ == "__main__":
     parser.add_argument('--seed', type=int, default=1337, help='random seed')
     parser.add_argument('--ratio', type=float, default=0.5, help='compression ratio')
     parser.add_argument('--iter_size', type=int, default=4, help='iterative_size for LLMLingua algorithm')
+    parser.add_argument("--channel_type", type=str, default="clean", choices=["clean", "erasure"], help="Physical channel model between compressed prompt and LLM.")
+    parser.add_argument("--erasure_prob", type=float, default=0.0, help="Erasure probability epsilon for the erasure channel.")
+    parser.add_argument("--erasure_mc_samples", type=int, default=1, help="Monte Carlo samples per (x,q,m) for channel averaging.")
 
     args = parser.parse_args()
     print(args)

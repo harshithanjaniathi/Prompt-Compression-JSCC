@@ -80,3 +80,20 @@ python RD_dual_LP_solver.py --data_path 'Mistral-7B-Instruct-v0.2_optimal.jsonl'
 python RD_dual_LP_solver.py --data_path 'Mistral-7B-Instruct-v0.2_optimal_forced_ft.jsonl' --condition 2 --rate_vals 0.12 0.13 0.15 0.2 0.25 0.3 0.35 0.4 0.45 0.5 0.55 0.6 0.65 0.7 0.75 0.8 0.85 0.9 0.95
 2. To obtain all optimal curves for the file 'Mistral-7B-Instruct-v0.2_accuracy_optimal_ft.jsonl' at certain rate values, run 
 python RD_dual_LP_solver.py --data_path 'Mistral-7B-Instruct-v0.2_accuracy_optimal_ft.jsonl' --condition 3 --rate_vals 0.12 0.13 0.15 0.2 0.25 0.3 0.35 0.4 0.45 0.5 0.55 0.6 0.65 0.7 0.75 0.8 0.85 0.9 0.95
+
+## Erasure-channel datasets (toy synthetic)
+To build an erasure-channel variant of the toy optimal-RD dataset and compute its curve:
+
+```bash
+cd optimal_rd
+python make_erasure_dataset.py \
+  --input_path datasets/<TOY_BASELINE>.jsonl \
+  --output_path datasets/<TOY_ERASURE_eps0.2>.jsonl \
+  --epsilon 0.2
+
+python RD_dual_LP_solver.py \
+  --data_path datasets/<TOY_ERASURE_eps0.2>.jsonl \
+  --condition 0 \
+  --rate_vals 0.1 0.2 0.3 0.4 0.5 \
+  --erasure
+```

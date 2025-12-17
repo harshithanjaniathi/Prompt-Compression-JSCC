@@ -31,7 +31,11 @@ def get_exp_name(args):
 
 ## load the dataset from data_path
 def load_dataset(data_path):
-    full_path = os.path.join('datasets', data_path)
+    # Accept either a bare filename under ./datasets or an explicit path.
+    if os.path.isabs(data_path) or os.path.exists(data_path):
+        full_path = data_path
+    else:
+        full_path = os.path.join('datasets', data_path)
     dataset = []
     with open(full_path, 'r') as f:
         for line in f:
@@ -51,21 +55,22 @@ def get_calX(dataset):
     return calX
 
 ## get unique prompt values from the dataset
-def get_calP(dataset, query=None):
+def get_calP(dataset, context_dict_key, query=None):
     calP = {}
     for entry in dataset:
         if (entry["query"] == query) or (query == None):
+            context_dict = entry.get(context_dict_key, {})
             p_val = entry["context"]
             if p_val in calP:
                 count, calM_p = calP[p_val]
                 calP[p_val] = (count + 1, calM_p)
             else:
                 # calP[p_val] = (1, generate_substrings(p_val))           # calM_p = pruned strings
-                calP[p_val] = (1, list(entry["context_dict"].keys())) # calM_p = all shorter strings
+                calP[p_val] = (1, list(context_dict.keys())) # calM_p = all shorter strings
     return calP
 
 ## get unique (priompt, query) values from the dataset
-def get_calPX(dataset):
+def get_calPX(dataset, context_dict_key):
     calPX = {}
     for entry in dataset:
         px_val = (entry["context"], entry["query"])
@@ -74,11 +79,11 @@ def get_calPX(dataset):
             calPX[px_val] = (count + 1, calM_x)
         else:
             # calPX[px_val] = (1, generate_substrings(entry["context"]))  # calM_p = pruned strings
-            calPX[px_val] = (1, list(entry["context_dict"].keys()))   # calM_p = all shorter strings
+            calPX[px_val] = (1, list(entry.get(context_dict_key, {}).keys()))   # calM_p = all shorter strings
     return calPX
 
 ## compute D_x and R_x (needed as input to Algorithm 1)
-def compute_L_D_mp(dataset, count_p, calM_p, p, l_p, N, x=None):
+def compute_L_D_mp(dataset, context_dict_key, loss_key, count_p, calM_p, p, l_p, N, x=None):
     L_mp_vals = []
     D_mp_vals = []
 
@@ -90,7 +95,9 @@ def compute_L_D_mp(dataset, count_p, calM_p, p, l_p, N, x=None):
             for entry in dataset:
                 if entry["context"] == p and ((entry["query"] == x) or (x == None)):
                     # _, curr_D_mp = entry["context_dict"].get(m)
-                    curr_D_mp = entry["context_dict"].get(m)
+                    curr_D_mp = entry.get(context_dict_key, {}).get(m)
+                    if curr_D_mp is None:
+                        continue
                     D_mp += curr_D_mp            
 
             D_mp = D_mp / N
@@ -101,11 +108,11 @@ def compute_L_D_mp(dataset, count_p, calM_p, p, l_p, N, x=None):
     D_pp = 0
     flag = 1
     for entry in dataset:
-        if "loss" not in entry:
+        if loss_key not in entry:
             flag = 0
             break
         if entry["context"] == p and ((entry["query"] == x) or (x == None)):
-            D_pp += entry["loss"]    
+            D_pp += entry[loss_key]    
     if flag == 1:        
         D_pp = D_pp / N
 
@@ -118,7 +125,7 @@ def compute_L_D_mp(dataset, count_p, calM_p, p, l_p, N, x=None):
     return L_mp_vals, D_mp_vals      # length 2^len(p) - 1
 
 ## compute D_xq and R_xq 
-def compute_L_D_mpx(dataset, count_px, calM_p, p, x, l_p, N):
+def compute_L_D_mpx(dataset, context_dict_key, loss_key, count_px, calM_p, p, x, l_p, N):
     L_mpx_vals = []
     D_mpx_vals = []
 
@@ -130,7 +137,9 @@ def compute_L_D_mpx(dataset, count_px, calM_p, p, x, l_p, N):
             for entry in dataset:
                 if entry["context"] == p and entry["query"] == x:
                     # _, curr_D_mpx = entry["context_dict"].get(m)
-                    curr_D_mpx = entry["context_dict"].get(m)
+                    curr_D_mpx = entry.get(context_dict_key, {}).get(m)
+                    if curr_D_mpx is None:
+                        continue
                     D_mpx += curr_D_mpx           
 
             D_mpx = D_mpx / N
@@ -141,11 +150,11 @@ def compute_L_D_mpx(dataset, count_px, calM_p, p, x, l_p, N):
     D_ppx = 0
     flag = 1
     for entry in dataset:
-        if "loss" not in entry:
+        if loss_key not in entry:
             flag = 0
             break
         if entry["context"] == p and entry["query"] == x:
-            D_ppx += entry["loss"] 
+            D_ppx += entry[loss_key] 
     if flag == 1:               
         D_ppx = D_ppx / N
 
@@ -270,14 +279,14 @@ def max_term(D_vals, L_vals, Lambda, rate_val):
 ######### Main ###############
 
 ## Main function
-def main(data_path, rate_vals, condition):
+def main(data_path, rate_vals, condition, context_dict_key, loss_key):
     dataset = load_dataset(data_path)
     file_name = os.path.splitext(os.path.basename(data_path))[0]
  
     if condition == 0 or condition == 3:
         print("Query-agnostic.")
         print("---------------------------------------------")
-        calP = get_calP(dataset)
+        calP = get_calP(dataset, context_dict_key)
         L_mp_vals_for_p = [np.zeros(5) for _ in range(len(calP))]
         D_mp_vals_for_p = [np.zeros(5) for _ in range(len(calP))]
 
@@ -285,7 +294,7 @@ def main(data_path, rate_vals, condition):
         for p in calP.keys():
             count_p, calM_p = calP.get(p)
             l_p = len(p)
-            L_mp_vals, D_mp_vals = compute_L_D_mp(dataset, count_p, calM_p, p, l_p, len(dataset))
+            L_mp_vals, D_mp_vals = compute_L_D_mp(dataset, context_dict_key, loss_key, count_p, calM_p, p, l_p, len(dataset))
             L_mp_vals_for_p[p_idx] = L_mp_vals
             D_mp_vals_for_p[p_idx] = D_mp_vals
             p_idx += 1
@@ -309,7 +318,7 @@ def main(data_path, rate_vals, condition):
     if condition == 1 or condition == 3:
         print("Query-aware, average.")
         print("---------------------------------------------")
-        calPX = get_calPX(dataset)
+        calPX = get_calPX(dataset, context_dict_key)
         L_mpx_vals_for_px = [np.zeros(5) for _ in range(len(calPX))]
         D_mpx_vals_for_px = [np.zeros(5) for _ in range(len(calPX))]
 
@@ -317,7 +326,7 @@ def main(data_path, rate_vals, condition):
         for p, x in calPX.keys():
             count_px, calM_p = calPX.get((p, x))
             l_p = len(p)
-            L_mpx_vals, D_mpx_vals = compute_L_D_mpx(dataset, count_px, calM_p, p, x, l_p, len(dataset))
+            L_mpx_vals, D_mpx_vals = compute_L_D_mpx(dataset, context_dict_key, loss_key, count_px, calM_p, p, x, l_p, len(dataset))
             L_mpx_vals_for_px[px_idx] = L_mpx_vals
             D_mpx_vals_for_px[px_idx] = D_mpx_vals
             px_idx += 1
@@ -360,7 +369,7 @@ def main(data_path, rate_vals, condition):
         print("\"queries\": [")
         for query in calX.keys():
             count_x = calX.get(query)
-            calP = get_calP(dataset, query=query)
+            calP = get_calP(dataset, context_dict_key, query=query)
             L_mp_vals_for_p = [np.zeros(1) for _ in range(len(calP))]
             D_mp_vals_for_p = [np.zeros(1) for _ in range(len(calP))]
 
@@ -368,7 +377,7 @@ def main(data_path, rate_vals, condition):
             for p in calP.keys():
                 count_p, calM_p = calP.get(p)
                 l_p = len(p)
-                L_mp_vals, D_mp_vals = compute_L_D_mp(dataset, count_p, calM_p, p, l_p, count_x, query)
+                L_mp_vals, D_mp_vals = compute_L_D_mp(dataset, context_dict_key, loss_key, count_p, calM_p, p, l_p, count_x, query)
                 L_mp_vals_for_p[p_idx] = L_mp_vals
                 D_mp_vals_for_p[p_idx] = D_mp_vals
                 p_idx += 1
@@ -413,6 +422,9 @@ if __name__ == "__main__":
     parser.add_argument("--condition", type=int, default = 0, help='(0) Query-agnostic; (1) Query-aware, average; (2) Query-aware, per query; (3) Do all and store results')
     parser.add_argument('--rate_vals', type=float, nargs='+', action='append', help='Rate values')
     parser.add_argument("--wandb_project", type=str, default="rd-lp-dual-eval", help="Name of wandb project")
+    parser.add_argument("--context_dict_key", type=str, default="context_dict", help="Key inside each JSON entry holding the distortion dictionary")
+    parser.add_argument("--loss_key", type=str, default="loss", help="Key holding the distortion of the full, uncompressed context")
+    parser.add_argument("--erasure", action="store_true", help="Shortcut to switch to erasure fields if make_erasure_dataset.py added context_dict_erasure/loss_erasure")
 
     args = parser.parse_args()
     
@@ -424,7 +436,10 @@ if __name__ == "__main__":
     #   "condition": args.condition
     #   })
 
-    main(args.data_path, args.rate_vals[0], args.condition)
+    context_dict_key = "context_dict_erasure" if args.erasure else args.context_dict_key
+    loss_key = "loss_erasure" if args.erasure else args.loss_key
+
+    main(args.data_path, args.rate_vals[0], args.condition, context_dict_key, loss_key)
 
     # while True:       # wait to get stored files
     #     pass
